@@ -141,7 +141,8 @@ Scripts specific to Flutter projects:
 
 Image and screenshot utilities:
 
-- `diagmerge` – Diagonally merge two same-size images with optional feathering
+- `diagmerge` – Diagonally merge two or more same-size images with optional
+  feathering
 - `shotproc` – Process a screenshot (resize, strip metadata, set quality)
 
 ### Rust

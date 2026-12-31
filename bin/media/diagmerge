@@ -5,15 +5,23 @@ usage() {
 	cat >&2 <<'USAGE'
 Usage:
   diagmerge [--width <width>] [--feather <sigma>]
-           [--quality <quality>] <image1> <image2> [<output>]
+           [--shares <list>] [--quality <quality>]
+           <image1> <image2> [<output>]
+  diagmerge [options] <image1> <image2> <image3>... <output>
 
-Create a diagonal merge: upper-left from image1, lower-right from image2.
+Create a diagonal merge of two or more images, in order from the upper left to
+the lower right. Each image gets an equal share of the area unless --shares
+says otherwise.
+
+With two names, the output is diagonal.webp. With more, the last is the output.
 
 Options:
-  -w, --width <width>      Resize both inputs to width in px
+  -w, --width <width>      Resize the inputs to width in px
                            (keeps aspect ratio)
-  -f, --feather <sigma>    Feather sigma in px for the diagonal edge
+  -f, --feather <sigma>    Feather sigma in px for the diagonal edges
                            (default: 0.8)
+  -s, --shares <list>      Relative area of each image, such as 3,4,3
+                           (default: equal)
   -q, --quality <quality>  Output quality for lossy formats like WebP/JPEG
                            (default: 90)
   -h, --help               Show this help message
@@ -29,10 +37,30 @@ need_cmd() {
 	command -v "$1" >/dev/null 2>&1 || die "Required command not found in PATH: $1"
 }
 
+# Prints the polygon covering the upper-left area of the first <count> shares.
+area_polygon() {
+	awk -v count="$1" -v shares="$2" -v w="$3" -v h="$4" 'BEGIN {
+		n = split(shares, part, ",")
+		for (i = 1; i <= n; i++) {
+			total += part[i]
+			if (i <= count) share += part[i]
+		}
+		share /= total
+		if (share <= 0.5) {
+			t = sqrt(2 * share)
+			printf "polygon 0,0 0,%.2f %.2f,0", t * h, t * w
+		} else {
+			t = 1 - sqrt(2 * (1 - share))
+			printf "polygon 0,0 0,%s %.2f,%s %s,%.2f %s,0", h, t * w, h, w, t * h, w
+		}
+	}'
+}
+
 # Defaults (populated/overridden by parse_args)
 WIDTH=""
 FEATHER="0.8"
 QUALITY="90"
+SHARES=""
 
 parse_args() {
 	positional=()
@@ -47,6 +75,11 @@ parse_args() {
 		-f | --feather)
 			[[ $# -ge 2 ]] || die "--feather requires a value"
 			FEATHER="$2"
+			shift 2
+			;;
+		-s | --shares)
+			[[ $# -ge 2 ]] || die "--shares requires a value"
+			SHARES="$2"
 			shift 2
 			;;
 		-q | --quality)
@@ -78,7 +111,7 @@ parse_args() {
 }
 
 validate_inputs() {
-	if [[ ${#positional[@]} -lt 2 || ${#positional[@]} -gt 3 ]]; then
+	if [[ ${#positional[@]} -lt 2 ]]; then
 		usage
 		exit 1
 	fi
@@ -88,49 +121,66 @@ main() {
 	parse_args "$@"
 	validate_inputs
 
-	local img1="${positional[0]}"
-	local img2="${positional[1]}"
-	local out="${positional[2]:-diagonal.webp}"
+	local out="diagonal.webp"
+	local images=("${positional[@]}")
+	if [[ ${#images[@]} -gt 2 ]]; then
+		out="${images[${#images[@]} - 1]}"
+		unset "images[${#images[@]}-1]"
+	fi
+	local count="${#images[@]}"
 
-	for f in "$img1" "$img2"; do
+	local f
+	for f in "${images[@]}"; do
 		[[ -f $f ]] || die "file not found: $f"
 	done
 
+	local shares="$SHARES"
+	if [[ -z $shares ]]; then
+		shares="$(printf '1,%.0s' "${images[@]}")"
+		shares="${shares%,}"
+	fi
+	[[ $shares =~ ^[1-9][0-9]*(,[1-9][0-9]*)+$ ]] ||
+		die "--shares takes whole numbers separated by commas: $shares"
+	local commas="${shares//[0-9]/}"
+	[[ $((${#commas} + 1)) -eq $count ]] ||
+		die "--shares needs one number for each of the $count images"
+
 	need_cmd magick
 
-	local w1 h1 w2 h2
-	w1="$(magick identify -ping -format "%w" "$img1")"
-	h1="$(magick identify -ping -format "%h" "$img1")"
-	w2="$(magick identify -ping -format "%w" "$img2")"
-	h2="$(magick identify -ping -format "%h" "$img2")"
-
-	if [[ $w1 != "$w2" || $h1 != "$h2" ]]; then
-		die "images must be the same size ($img1: ${w1}x${h1}, $img2: ${w2}x${h2})"
-	fi
+	local w h size
+	w="$(magick identify -ping -format "%w" "${images[0]}")"
+	h="$(magick identify -ping -format "%h" "${images[0]}")"
+	for f in "${images[@]:1}"; do
+		size="$(magick identify -ping -format "%wx%h" "$f")"
+		[[ $size == "${w}x${h}" ]] ||
+			die "images must be the same size (${images[0]}: ${w}x${h}, $f: $size)"
+	done
 
 	declare -a resize_args=()
-	local w="$w1"
-	local h="$h1"
 
 	if [[ -n $WIDTH ]]; then
 		resize_args=(-resize "${WIDTH}x")
-		w="$(magick "$img1" ${resize_args[@]+"${resize_args[@]}"} -ping -format "%w" info:)"
-		h="$(magick "$img1" ${resize_args[@]+"${resize_args[@]}"} -ping -format "%h" info:)"
+		w="$(magick "${images[0]}" ${resize_args[@]+"${resize_args[@]}"} -ping -format "%w" info:)"
+		h="$(magick "${images[0]}" ${resize_args[@]+"${resize_args[@]}"} -ping -format "%h" info:)"
 	fi
 
-	magick \
-		\( "$img2" ${resize_args[@]+"${resize_args[@]}"} \) \
-		\( "$img1" ${resize_args[@]+"${resize_args[@]}"} -alpha set \
-		\( -size "${w}x${h}" xc:none -fill white \
-		-draw "polygon 0,0 0,${h} ${w},0" \
-		-blur "0x${FEATHER}" \
-		\) \
-		-compose DstIn -composite \
-		\) \
-		-compose Over -composite \
-		-strip \
-		-quality "$QUALITY" \
-		"$out"
+	# Lay each image over the ones after it, cut off along its lower-right edge.
+	local layers=(\( "${images[count - 1]}" ${resize_args[@]+"${resize_args[@]}"} \))
+	local i
+	for ((i = count - 1; i > 0; i--)); do
+		layers+=(
+			\( "${images[i - 1]}" ${resize_args[@]+"${resize_args[@]}"} -alpha set
+			\( -size "${w}x${h}" xc:none -fill white
+			-draw "$(area_polygon "$i" "$shares" "$w" "$h")"
+			-blur "0x${FEATHER}"
+			\)
+			-compose DstIn -composite
+			\)
+			-compose Over -composite
+		)
+	done
+
+	magick "${layers[@]}" -strip -quality "$QUALITY" "$out"
 
 	echo "Wrote $out"
 }
